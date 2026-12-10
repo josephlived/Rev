@@ -150,7 +150,12 @@ def fetch_daily_index(filing_date: date, session: requests.Session) -> pd.DataFr
     Download the EDGAR daily filing index for filing_date and return a
     DataFrame with columns:
         form_type, company_name, cik, date_filed, filename
-    Raises a user-friendly ValueError if no index exists (e.g. weekend/holiday).
+
+    Reads form.YYYYMMDD.idx. If the SEC hasn't published it for that day but
+    has published company.YYYYMMDD.idx (same filings, sorted by company; seen
+    for Dec 7-8, 2026), reads that instead and marks the result with
+    df.attrs["index_file"] = "company". Raises SecAccessError / ValueError
+    when neither exists (weekend, holiday, or not published yet).
     """
     quarter = (filing_date.month - 1) // 3 + 1
     url = EDGAR_DAILY_INDEX_URL.format(
@@ -158,7 +163,15 @@ def fetch_daily_index(filing_date: date, session: requests.Session) -> pd.DataFr
         quarter=quarter,
         date=filing_date.strftime("%Y%m%d"),
     )
-    return fetch_daily_index_from_url(url, filing_date, session)
+    try:
+        return fetch_daily_index_from_url(url, filing_date, session)
+    except (SecAccessError, ValueError) as missing:
+        try:
+            df = fetch_daily_index_from_url(url.replace("/form.", "/company."), filing_date, session)
+        except (SecAccessError, ValueError):
+            raise missing from None
+        df.attrs["index_file"] = "company"
+        return df
 
 
 def fetch_daily_index_from_url(
@@ -185,8 +198,11 @@ def fetch_daily_index_from_url(
 
 
 def parse_daily_index_text(raw_text: str) -> pd.DataFrame:
-    """Parse the contents of a SEC form daily index file."""
+    """Parse a SEC daily index file: form.idx, or company.idx (detected by its
+    "Company Name" header)."""
     lines = raw_text.splitlines()
+    if any(line.startswith("Company Name") for line in lines[:20]):
+        return _parse_company_index_lines(lines)
     sep_idx = next(
         (i for i, line in enumerate(lines) if line.startswith("---")), None
     )
@@ -221,6 +237,81 @@ def parse_daily_index_text(raw_text: str) -> pd.DataFrame:
     df["company_name"] = df["company_name"].str.strip()
     df["filename"] = df["filename"].str.strip()
     return df
+
+
+_COMPANY_IDX_TAIL_RE = re.compile(
+    r"^(?P<form_type>.*?)\s+(?P<cik>\d+)\s+(?P<date_filed>\d{8})\s+(?P<filename>\S+)\s*$"
+)
+
+
+def _parse_company_index_lines(lines: list[str]) -> pd.DataFrame:
+    """company.idx: company name up to the "Form Type" column, then form type,
+    CIK, date and file. The form type has variable width, so the row is read
+    from the right."""
+    header = next(i for i, line in enumerate(lines) if line.startswith("Company Name"))
+    form_col = lines[header].find("Form Type")
+    sep_idx = next(
+        (i for i in range(header, len(lines)) if lines[i].startswith("---")), None
+    )
+    if form_col < 0 or sep_idx is None:
+        raise ValueError(
+            "Could not parse EDGAR company index file. The file format may have changed."
+        )
+    rows = []
+    for line in lines[sep_idx + 1:]:
+        match = _COMPANY_IDX_TAIL_RE.match(line[form_col:]) if line.strip() else None
+        if match and line[:form_col].strip():
+            rows.append({"company_name": line[:form_col].strip(), **match.groupdict()})
+    if not rows:
+        raise ValueError(
+            "Failed to parse EDGAR company index file: no filing rows matched the expected format."
+        )
+    df = pd.DataFrame(rows, columns=["form_type", "company_name", "cik", "date_filed", "filename"])
+    df["form_type"] = df["form_type"].str.strip()
+    df["form_type_normalized"] = df["form_type"].map(normalize_form_type)
+    return df
+
+
+def sec_closed(day: date) -> bool:
+    """True on weekends and US federal holidays (as observed), when EDGAR
+    publishes no daily index. Other missing days mean "not published yet"."""
+    if day.weekday() >= 5:
+        return True
+    return day in _federal_holidays(day.year)
+
+
+def _federal_holidays(year: int) -> set[date]:
+    def nth_weekday(month: int, weekday: int, n: int) -> date:
+        first = date(year, month, 1)
+        return first.replace(day=1 + (weekday - first.weekday()) % 7 + 7 * (n - 1))
+
+    def last_weekday(month: int, weekday: int) -> date:
+        last = date(year, month, _days_in_month(year, month))
+        return last.fromordinal(last.toordinal() - (last.weekday() - weekday) % 7)
+
+    def observed(d: date) -> date:
+        # Saturday holidays are observed on Friday, Sunday ones on Monday
+        return d.fromordinal(d.toordinal() + {5: -1, 6: 1}.get(d.weekday(), 0))
+
+    fixed = [date(year, 1, 1), date(year, 6, 19), date(year, 7, 4),
+             date(year, 11, 11), date(year, 12, 25)]
+    holidays = {observed(d) for d in fixed}
+    holidays |= {
+        nth_weekday(1, 0, 3),   # Martin Luther King Jr. Day
+        nth_weekday(2, 0, 3),   # Washington's Birthday
+        last_weekday(5, 0),     # Memorial Day
+        nth_weekday(9, 0, 1),   # Labor Day
+        nth_weekday(10, 0, 2),  # Columbus Day
+        nth_weekday(11, 3, 4),  # Thanksgiving
+    }
+    # Next year's New Year's Day falls on Dec 31 when it is a Saturday
+    holidays.add(observed(date(year + 1, 1, 1)))
+    return holidays
+
+
+def _days_in_month(year: int, month: int) -> int:
+    nxt = date(year + (month == 12), month % 12 + 1, 1)
+    return (nxt.toordinal() - date(year, month, 1).toordinal())
 
 
 def parse_daily_index_file(file_obj) -> pd.DataFrame:
