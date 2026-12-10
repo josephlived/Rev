@@ -356,7 +356,7 @@ with st.sidebar:
         options=["Fetch from SEC", "Upload .idx file"],
         index=0,
         label_visibility="collapsed",
-        help="Use SEC directly by default, or drag a downloaded form.YYYYMMDD.idx file here when SEC blocks access.",
+        help="Use SEC directly by default, or drag a downloaded form.YYYYMMDD.idx (or company.YYYYMMDD.idx) file here when SEC blocks access.",
     )
     idx_file = None
     if index_source == "Upload .idx file":
@@ -619,6 +619,10 @@ if fetch_btn:
 
         all_raw: list[pd.DataFrame] = []
         blocked_dates: list[tuple[datetime.date, edgar.SecAccessError]] = []
+        # Business days with no SEC list at all (not published yet), and days
+        # read from company.idx because the SEC published only that file
+        missing_dates: list[datetime.date] = []
+        company_index_dates: list[datetime.date] = []
         fetch_label = (
             f"Fetching EDGAR daily index for {date_label}..."
             if len(dates_to_fetch) == 1
@@ -629,23 +633,39 @@ if fetch_btn:
                 if len(dates_to_fetch) > 1:
                     status.update(label=f"Fetching {day} ({i}/{len(dates_to_fetch)})...")
                 try:
-                    all_raw.append(edgar.fetch_daily_index(day, session))
-                except ValueError:
-                    skipped_dates.append(day)
-                except edgar.SecAccessError as exc:
+                    day_df = edgar.fetch_daily_index(day, session)
+                    all_raw.append(day_df)
+                    if day_df.attrs.get("index_file") == "company":
+                        company_index_dates.append(day)
+                except (ValueError, edgar.SecAccessError) as exc:
                     # SEC serves HTTP 403 (not 404) for a daily index that does not
-                    # exist, which is exactly what a federal holiday looks like. Skip
-                    # the day and keep going instead of aborting the whole range; a
-                    # genuine block is caught after the loop, when no day succeeded.
-                    skipped_dates.append(day)
-                    blocked_dates.append((day, exc))
+                    # exist. On a holiday that's expected; on a business day it
+                    # means the SEC hasn't published it (yet), so say so. A genuine
+                    # block is caught after the loop, when no day succeeded.
+                    (skipped_dates if edgar.sec_closed(day) else missing_dates).append(day)
+                    if isinstance(exc, edgar.SecAccessError):
+                        blocked_dates.append((day, exc))
                 except Exception as exc:
                     status.update(label="Fetch error", state="error")
                     st.error(f"EDGAR fetch error on {day}: {exc}")
                     st.stop()
 
             if not all_raw:
-                if blocked_dates:
+                if missing_dates:
+                    status.update(label="SEC filing list not available", state="error")
+                    st.error(
+                        "The SEC has no filing list for "
+                        + ", ".join(f"{d:%a %b %d, %Y}" for d in missing_dates)
+                        + (" (business day, not a holiday)." if len(missing_dates) == 1
+                           else " (business days, not holidays).")
+                        + " Either it isn't published yet "
+                        "or the SEC is blocking access. Try again later, or switch the "
+                        "sidebar source to `Upload .idx file` and drag in the SEC index manually."
+                    )
+                    missing_urls = [e.url for d, e in blocked_dates if d in missing_dates]
+                    if missing_urls:
+                        st.caption(f"Checked URL: {missing_urls[0]}")
+                elif blocked_dates:
                     _, first_exc = blocked_dates[0]
                     status.update(label="SEC access denied", state="error")
                     st.error(
@@ -666,18 +686,33 @@ if fetch_btn:
             raw_df = pd.concat(all_raw, ignore_index=True).drop_duplicates()
             complete_label = f"Daily index fetched - {len(raw_df):,} total filings"
             if skipped_dates:
-                complete_label += f" ({len(skipped_dates)} date(s) skipped - no index published)"
+                complete_label += f" ({len(skipped_dates)} holiday(s) skipped)"
+            if missing_dates:
+                complete_label += f" ({len(missing_dates)} day(s) missing)"
             status.update(label=complete_label, state="complete")
+
+        if missing_dates:
+            st.warning(
+                "**Filings missing for " + ", ".join(f"{d:%a %b %d}" for d in missing_dates)
+                + ":** the SEC hasn't published its filing list for "
+                + ("this business day" if len(missing_dates) == 1 else "these business days")
+                + " yet. Results below don't include them. Run again later."
+            )
+        if company_index_dates:
+            st.caption(
+                "For " + ", ".join(f"{d:%b %d}" for d in company_index_dates)
+                + " the SEC published only its company-sorted list (company.idx); "
+                "Ledger used it. It contains the same filings."
+            )
 
         if skipped_dates:
             with st.expander(
-                f"{len(skipped_dates)} date(s) skipped - no EDGAR index published",
+                f"{len(skipped_dates)} federal holiday(s) skipped",
                 expanded=False,
             ):
                 st.caption(
-                    "EDGAR publishes a daily index only on SEC business days. Weekends are "
-                    "excluded automatically; the dates below are federal holidays or days "
-                    "with no index file."
+                    "EDGAR publishes no daily index on weekends and federal holidays. "
+                    "Weekends are excluded automatically; these dates are holidays."
                 )
                 st.write("\n".join(f"- {day:%B %d, %Y} ({day:%A})" for day in skipped_dates))
 
